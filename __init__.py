@@ -9,7 +9,7 @@ bl_info = {
     "warning": "",
     "category": "View Layers",
     "blender": (5, 0, 0),
-    "version": (2, 1, 1),
+    "version": (2, 2, 0),
 }
 
 # get addon name and version to use them automaticaly in the addon
@@ -19,6 +19,7 @@ ADDON_VERSION = '. '.join([str(n) for n in bl_info["version"]])
 ### import modules ###
 import bpy
 import os
+import re
 import json
 from random import uniform
 
@@ -29,18 +30,133 @@ PRECOMP_SCENE_SUFFIXE = "_Pre-Compositing"
 # keep a margin under the ~260 characters windows MAX_PATH limit (frame number + extension are appended)
 MAX_PATH_LENGTH = 250
 
-def get_base_path(scene):
-    # remove main output namefile to keep only filepath : 
-    main_file_output = scene.render.filepath
-    possible_separator = ["\\"]
-    for separator in possible_separator:
-        if separator in main_file_output:
-            main_file_output = main_file_output.split(separator)
-            file_name = main_file_output[-1]
-            main_file_output.remove(file_name)
-            main_file_output = separator.join(main_file_output)
-            main_file_output = f"{main_file_output}{separator}"
-    return main_file_output
+## Nodes base path
+## The base path is a full template, independent from the scene render path:
+## setting the render path (Set Output Path addon) no longer changes the nodes base path.
+## Before, the base path was the render path folder + 'basepath_previs'. On first use in a scene,
+## 'basepath_template' is initialized with the same result: folder part of the Set Output Path template
+## (or of the render path when that addon is not enabled) + 'basepath_previs'.
+
+def get_sop_props(scene):
+    """Set Output Path addon properties, None when the addon is not enabled"""
+    return getattr(scene, "setoutputpath_props", None)
+
+def split_tokens(template):
+    return [token for token in template.split("**") if token]
+
+def directory_tokens(tokens):
+    """Tokens of the legacy render path folder.
+    The legacy code cut the render path at its last BACKSLASH only: with a template like
+    '[Output Folder]\\[File Name]/[File Version]/' the folder was '[Output Folder]\\' and the base
+    path template added the rest. Cut at the last backslash, at the last slash only when there is none"""
+    for separators in ("\\", ("/", "\\")):
+        for index in reversed(range(len(tokens))):
+            if tokens[index].endswith(separators):
+                return tokens[:index + 1]
+    return []
+
+def directory_part(path):
+    """Legacy render path folder of a resolved path, same rule as directory_tokens"""
+    index = path.rfind("\\")
+    if index == -1:
+        index = path.rfind("/")
+    return path[:index + 1]
+
+def compose_legacy_basepath(scene, basepath_previs=None):
+    """Base path template equivalent to the legacy 'render path folder + basepath_previs'"""
+    if basepath_previs is None:
+        basepath_previs = scene.vloutputs_props.basepath_previs
+    sop_props = get_sop_props(scene)
+    if sop_props is not None:
+        tokens = directory_tokens(split_tokens(sop_props.output_path_previs))
+    else:
+        # literal folder of the current render path
+        render_path = scene.render.filepath
+        folder = directory_part(render_path)
+        tokens = [folder] if folder else []
+    return "**".join(tokens + split_tokens(basepath_previs))
+
+def ensure_basepath_template(scene):
+    """Initialize the scene base path template from the legacy settings, once"""
+    props = scene.vloutputs_props
+    if props.basepath_initialized:
+        return
+    props.basepath_template = compose_legacy_basepath(scene)  # update callback sets basepath_initialized
+
+def get_basepath_template(scene):
+    """Base path template, without writing anything (usable in UI draw)"""
+    props = scene.vloutputs_props
+    if props.basepath_initialized:
+        return props.basepath_template
+    return compose_legacy_basepath(scene)
+
+def is_absolute(path):
+    return os.path.isabs(path) or bool(re.match(r'^[A-Za-z]:[\\/]', path)) or path.startswith(("/", "\\"))
+
+def clean_path(path):
+    """Collapse repeated separators, keeping a leading '//' (blend relative) or '\\\\' (UNC)"""
+    prefix = ""
+    for start in ("//", "\\\\"):
+        if path.startswith(start):
+            prefix, path = start, path[len(start):]
+            break
+    return prefix + re.sub(r'[\\/]{2,}', lambda m: m.group(0)[0], path)
+
+def resolve_basepath(scene, layer_name):
+    """Node directory of a view layer, from the base path template"""
+    props = scene.vloutputs_props
+    path = nodes_paths(layer_name, "", get_basepath_template(scene), False,
+                       scene=scene, translate=not props.change_only_node_output)
+    # always written relative to the blend file
+    if is_absolute(path) and not path.startswith("//"):
+        if bpy.data.filepath:
+            trailing = path.endswith(("/", "\\"))
+            try:
+                path = bpy.path.relpath(path)
+            except ValueError:
+                pass  # other drive: can't be relative, keep absolute
+            else:
+                if trailing and not path.endswith(("/", "\\")):
+                    path += "/"
+    elif not path.startswith("//"):
+        path = "//" + path
+    return clean_path(path)
+
+def get_file_version(scene):
+    """Version from the Snapshot Files addon.
+    The 'Snapshots_History' text is stored in the blend so it follows file copies:
+    it has priority on the snapshotfiles_props scene property (not reliable on a copied file)"""
+    text = bpy.data.texts.get('Snapshots_History')
+    if text and len(text.lines):
+        # first line: "-- Current File version : v002 --"
+        if found := re.search(r'v(\d+)', text.lines[0].body):
+            return f"v{found.group(1)}"
+    snap_props = getattr(scene, "snapshotfiles_props", None)
+    if snap_props and getattr(snap_props, "file_version", ""):
+        return snap_props.file_version
+    return "v001"
+
+def get_prefs(context):
+    addon = context.preferences.addons.get(__package__)
+    return addon.preferences if addon else None
+
+# path fields buttons: (field, label, description, icon)
+FIELD_BUTTONS = [
+    ("[Output Folder]", "Output Folder", "insert Output Folder (from the Set Output Path addon settings)", "FILE_FOLDER"),
+    ("[File Name]", "File Name", "insert File Name", "FILE_BLEND"),
+    ("[File Version]", "File Version", "insert File Version (from the Snapshot Files addon history)", "LINENUMBERS_ON"),
+    ("[Scene Name]", "Scene", "insert Scene Name", "SCENE_DATA"),
+    ("[Camera Name]", "Camera", "insert Camera Name", "CAMERA_DATA"),
+    ("[Layer Name]", "View Layer", "insert View Layer Name", "RENDERLAYERS"),
+    ("[Pass Name]", "Pass", "insert Pass Name (subpath only)", "IMAGE_PLANE"),
+    ("[User]", "User", "insert user's name", "USER"),
+]
+SEPARATOR_BUTTONS = [
+    ("/", "/", "insert slash", "NONE"),
+    ("_", "_", "insert underscore", "NONE"),
+    ("-", "-", "insert dash", "NONE"),
+    (".", ".", "insert dot", "NONE"),
+]
 
 def get_compositing_tree(scene):
     # since Blender 5.0 the compositor tree is a node group datablock, create one if the scene has none
@@ -56,11 +172,23 @@ class VLOUTPUT_Preferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
     precomp_checkbox_pref : bpy.props.BoolProperty(name="Precomp Tab", default=False, description = "if checked, show precomp tab")
+    show_raw_templates : bpy.props.BoolProperty(name="Show Raw Templates", default=False,
+        description="Show the path templates as editable text fields, to debug or to copy paste them between blends")
 
     def draw(self, context):
         layout = self.layout
         row = layout.row()
         row.prop(self, "precomp_checkbox_pref")
+        layout.prop(self, "show_raw_templates")
+
+def on_basepath_template_update(self, context):
+    # set by the user, by paste, or initialized from the legacy settings
+    if not self.basepath_initialized:
+        self.basepath_initialized = True
+
+def on_basepath_previs_update(self, context):
+    # legacy property, still set by other addons' scripts: rebuild the template the legacy way
+    self.basepath_template = compose_legacy_basepath(self.id_data, self.basepath_previs)
 
 # region create properties
 class VLOUTPUT_properties(bpy.types.PropertyGroup):
@@ -92,13 +220,18 @@ class VLOUTPUT_properties(bpy.types.PropertyGroup):
     change_only_node_output : bpy.props.BoolProperty (default=False,name="Change Only Node Path",description="if checked, will only change in the node output path, without touching the base path")
     del_x_signs : bpy.props.IntProperty (default=0,name="Delete X First Signs",description="")
 
-    path_to_change_options = [("Base Path","Base Path","base path from the main output",0),
+    path_to_change_options = [("Base Path","Base Path","directory of the file output nodes (independent from the render path)",0),
                             ("Subpath","Subpath","subpath for all outputs of a node output",1)
                             ]
     path_to_change : bpy.props.EnumProperty (items = path_to_change_options,name = "Path to Change",description = "choose selection type",default=1)
     
-    #basepath_prop: bpy.props.BoolProperty(default=False, name="", description='')
-    basepath_previs: bpy.props.StringProperty(default="", name="", description='')
+    # legacy: added to the render path folder. Setting it rebuilds basepath_template the legacy way
+    basepath_previs: bpy.props.StringProperty(default="", name="", description='Legacy base path, added to the render path folder',
+                                              update=on_basepath_previs_update)
+    basepath_template: bpy.props.StringProperty(default="", name="Base Path Template",
+                                                description='Directory of the file output nodes, independent from the render path',
+                                                update=on_basepath_template_update)
+    basepath_initialized: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
     #subpath_prop: bpy.props.BoolProperty(default=True, name="", description='')
     subpath_previs: bpy.props.StringProperty(default="[Layer Name]**/**[Pass Name]**/", name="Output previs", description='output path')
     customfield_a: bpy.props.StringProperty(default="", name="", description='First user custom field (A)')
@@ -164,8 +297,12 @@ class VLOUTPUT_PT_filesoutput(bpy.types.Panel):
         split.operator("vloutputs.createnodesoutput", text=text, emboss=True, depress=False, icon=icon)
         split.prop(vloutputs_props, "outputs_reset_selection")
         ## path selection
-        outputs_basepathprevis = vloutputs_props.basepath_previs.replace("**", "")
+        prefs = get_prefs(context)
+        show_raw = prefs.show_raw_templates if prefs else False
+        basepath_template = get_basepath_template(context.scene)
+        outputs_basepathprevis = basepath_template.replace("**", "")
         outputs_subpathprevis = vloutputs_props.subpath_previs.replace("**", "")
+        layer_name = context.view_layer.name
         pathbox = layout.box()
         ## box for each path
         row = pathbox.row()
@@ -173,11 +310,9 @@ class VLOUTPUT_PT_filesoutput(bpy.types.Panel):
         subrow = row.row(align=True)
         subrow.operator('vloutputs.copy_path_templates', text="", icon="COPYDOWN")
         subrow.operator('vloutputs.paste_path_templates', text="", icon="PASTEDOWN")
-        row = pathbox.row()
-        colA = row.column()
-        bpbox = colA.box()
-        colB = row.column()
-        subbox = colB.box()
+        # stacked vertically, side by side takes too much width
+        bpbox = pathbox.box()
+        subbox = pathbox.box()
         if vloutputs_props.path_to_change == "Base Path": 
             bpbox.active = True
             subbox.active = False
@@ -189,22 +324,32 @@ class VLOUTPUT_PT_filesoutput(bpy.types.Panel):
             base_icon = "BLANK1"
             sub_icon = "FOLDER_REDIRECT"
 
-        ## subpath box
+        ## base path box (independent from the render path)
         split = bpbox.split(factor=.9)
-        #split = row.split(factor=.1)
-        add_user = f" [+] {outputs_basepathprevis}" if outputs_basepathprevis != "" else ""
-        split.label(icon=base_icon,text=f"Base_Path: {get_base_path(bpy.context.scene)}{add_user}")
-        if vloutputs_props.path_to_change == "Base Path": 
+        split.label(icon=base_icon, text=f"Base Path: {outputs_basepathprevis}")
+        if vloutputs_props.path_to_change == "Base Path":
             split.operator('vloutputs.dellastcharacter', text="", icon="TRIA_LEFT_BAR")
-        bprow = bpbox.row()
-        bprow.label(text="")
+        if show_raw:
+            if vloutputs_props.basepath_initialized:
+                bpbox.prop(vloutputs_props, "basepath_template", text="")
+            else:
+                bpbox.label(text="(from render path template until edited)")
+        row = bpbox.row()
+        row.active = False
+        row.label(text=resolve_basepath(context.scene, layer_name), icon='RIGHTARROW_THIN')
 
         ## subpath box
         row = subbox.row()
         split = row.split(align=True, factor=0.9)
         split.label(icon=sub_icon,text=f"Subpath: {outputs_subpathprevis}")
-        if vloutputs_props.path_to_change == "Subpath": 
+        if vloutputs_props.path_to_change == "Subpath":
             split.operator('vloutputs.dellastcharacter', text="", icon="TRIA_LEFT_BAR")
+        if show_raw:
+            subbox.prop(vloutputs_props, "subpath_previs", text="")
+        row = subbox.row()
+        row.active = False
+        row.label(text=nodes_paths(layer_name, "Image", vloutputs_props.subpath_previs, True, scene=context.scene),
+                  icon='RIGHTARROW_THIN')
         row = subbox.row()
         if vloutputs_props.pathlength >= MAX_PATH_LENGTH:
             str_check = "too long for windows !!"
@@ -216,40 +361,21 @@ class VLOUTPUT_PT_filesoutput(bpy.types.Panel):
 
         ## fields options
         box = layout.box()
-        
-        # text blocs
-        def ui_blocs(list):
-            iter = 0
-            for char, label, descr, icon in list:
-                operator = row.operator('vloutputs.add_character_enum', text=label, icon=icon)
+
+        def ui_blocs(layout, buttons):
+            for char, label, descr, icon in buttons:
+                cell = layout.row(align=True)
+                # pass name only makes sense in the subpath
+                cell.enabled = char != "[Pass Name]" or vloutputs_props.path_to_change == "Subpath"
+                operator = cell.operator('vloutputs.add_character_enum', text=label, icon=icon)
                 operator.character = char
                 operator.tooltip = descr
-                iter += 1
 
-        # main options
-        row = box.row()
-        char_options_A = [
-            ("[File Name]", "", "insert File Name", "FILE_BLEND"),
-            ("[Scene Name]", "", "insert Scene Name", "SCENE_DATA"),
-            ("[File Version]", "", "insert File Version (need addon called snapshot files)", "LINENUMBERS_ON"),
-            ("[User]", "", "insert user's name", "USER"),
-            ("[Camera Name]", "", "insert Camera Name", "CAMERA_DATA"),
-            ("[Layer Name]", "", "insert Layer Name", "RENDERLAYERS"),
-            # ("[Output Folder]","", "insert Output Folder","FILE_FOLDER"),
-            ("[Pass Name]", "", "Pass Name", "IMAGE_PLANE"),
-        ]
-        ui_blocs(char_options_A)
+        # fields buttons, with their names
+        grid = box.grid_flow(row_major=True, columns=4, even_columns=True, even_rows=True, align=True)
+        ui_blocs(grid, FIELD_BUTTONS)
         # separators
-        # row = box.row()
-        row.label(text="")
-        char_options_B = [
-            ("/", "/", "insert slash", "NONE"),
-            ("_", "_", "insert underscore", "NONE"),
-            ("-", "-", "insert dash", "NONE"),
-            (".", ".", "insert dot", "NONE"),
-            # ("\\", "\\","insert backslash", "NONE"),
-        ]
-        ui_blocs(char_options_B)
+        ui_blocs(box.row(align=True), SEPARATOR_BUTTONS)
 
 class VLOUTPUT_PT_filesoutputfieldsoptions(bpy.types.Panel):
     bl_label = "Fields Options"
@@ -268,24 +394,20 @@ class VLOUTPUT_PT_filesoutputfieldsoptions(bpy.types.Panel):
         vloutputs_props = context.scene.vloutputs_props
         layout = self.layout
 
-        ### custom fields
+        ### custom fields (values are the Set Output Path ones, used by nodes_paths)
         box = layout.box()
         row = box.row()
-        row.label(text="Add custom fields:")
-        row = box.row()
-        split = row.split(factor=2/5)
-        split.operator('vloutputs.add_character_enum', text="Custom A").character = "[Custom A]"
-        split.prop(vloutputs_props, "output_customfield_a",text="" )
-        split = row.split(factor=2/5)
-        split.operator('vloutputs.add_character_enum', text="Custom B").character = "[Custom B]"
-        split.prop(vloutputs_props, "output_customfield_b",text="" )
-        row = box.row()
-        split = row.split(factor=2/5)
-        split.operator('vloutputs.add_character_enum', text="Custom C").character = "[Custom C]"
-        split.prop(vloutputs_props, "output_customfield_c",text="" )
-        split = row.split(factor=2/5)
-        split.operator('vloutputs.add_character_enum', text="Custom D").character = "[Custom D]"
-        split.prop(vloutputs_props, "output_customfield_d",text="" )
+        row.label(text="Add custom fields (values shared with Set Output Path):")
+        sop_props = get_sop_props(context.scene)
+        for letters in (("A", "B"), ("C", "D")):
+            row = box.row()
+            for letter in letters:
+                split = row.split(factor=2/5)
+                split.operator('vloutputs.add_character_enum', text=f"Custom {letter}").character = f"[Custom {letter}]"
+                if sop_props is not None:
+                    split.prop(sop_props, f"output_customfield_{letter.lower()}", text="")
+                else:
+                    split.label(text="(Set Output Path disabled)")
 
         ### options
         box = layout.box()
@@ -504,17 +626,24 @@ def create_renderlayers_nodes(selected_scene, selected_scene_layer_list):
 
 # region info gathering func.
 # grab all informations given by the user regarding the name of the layers
-def nodes_paths(layername, outputname, outputpath, del_signs):
-    scene = bpy.context.scene
+def nodes_paths(layername, outputname, outputpath, del_signs, scene=None, translate=True):
+    scene = scene or bpy.context.scene
     vloutput_path = outputpath
-    del_x_signs = bpy.context.scene.vloutputs_props.del_x_signs
-    output_corresponding = bpy.context.scene.vloutputs_props.output_corresponding
+    del_x_signs = scene.vloutputs_props.del_x_signs
+    output_corresponding = scene.vloutputs_props.output_corresponding if translate else ""
+    # custom fields and output folder values come from the Set Output Path addon
+    sop_props = get_sop_props(scene)
+    def sop_value(attr, default=""):
+        return getattr(sop_props, attr, default) if sop_props is not None else default
     output_split = vloutput_path.split("**")
     #print(f"{output_split=}")
     vloutput_filepath = ""
+    clean_filepath = ""
     for elem in output_split:
         if elem == "[Base Path]":
             elem = ""
+        elif elem == "[Output Folder]":
+            elem = sop_value("output_custom_filepath", "Output")
         elif elem == "[File Name]":
             elem = os.path.basename(bpy.data.filepath).split(".")[0]
         elif elem == "[Scene Name]":
@@ -526,22 +655,15 @@ def nodes_paths(layername, outputname, outputpath, del_signs):
         elif elem == "[User]":
             elem = os.getlogin()
         elif elem == "[Custom A]":
-            elem = scene.setoutputpath_props.output_customfield_a
+            elem = sop_value("output_customfield_a")
         elif elem == "[Custom B]":
-            elem = scene.setoutputpath_props.output_customfield_b
+            elem = sop_value("output_customfield_b")
         elif elem == "[Custom C]":
-            elem = scene.setoutputpath_props.output_customfield_c
+            elem = sop_value("output_customfield_c")
         elif elem == "[Custom D]":
-            elem = scene.setoutputpath_props.output_customfield_d
+            elem = sop_value("output_customfield_d")
         elif elem == "[File Version]":
-            if hasattr(bpy.context.scene, "snapshotfiles_props"):
-                file_version = getattr(bpy.context.scene.snapshotfiles_props, "file_version")
-            elif 'Snapshots_History' in bpy.data.texts.keys(): # if older version of snapshot file
-                snap_history = bpy.data.texts['Snapshots_History'].lines[0].body
-                file_version = snap_history.replace("--", "").split(":")[-1].strip()
-            else:
-                file_version = "v001"
-            elem = file_version
+            elem = get_file_version(scene)
         elif elem == "[Pass Name]":
             elem = outputname
         # elif elem == "[Frame Number]":
@@ -555,21 +677,16 @@ def nodes_paths(layername, outputname, outputpath, del_signs):
                 obj = getattr(obj, part)
             elem = obj
         
-        vloutput_filepath += elem # create the complete path
+        vloutput_filepath += str(elem) # create the complete path
 
-        clean_filepath = vloutput_filepath.replace("\\\\", "\\").replace("\\//", "\\").replace("////", "//") # clean to avoid dirty things 
-        # change names regarding the translation dic (Image=rgba, etc)
-        outputs_output_corresponding_list = output_corresponding.split(',')
-        outputs_output_corresponding_dict = {}
-        for corres in outputs_output_corresponding_list:
-            corres = corres.replace(" ","")
-            corres_split = corres.split("=")
-            outputs_output_corresponding_dict[corres_split[0]] = corres_split[-1]
-            #print(f"{outputs_output_corresponding_dict=}")
-        # check if user wants to change the string
-        for string in outputs_output_corresponding_dict.keys():
-            if string in clean_filepath :
-                clean_filepath = clean_filepath.replace(string,outputs_output_corresponding_dict.get(string))
+    clean_filepath = clean_path(vloutput_filepath) # clean to avoid dirty things (keeps '//' and UNC prefixes)
+    # change names regarding the translation dic (Image=rgba, etc)
+    for corres in output_corresponding.split(','):
+        corres_split = corres.replace(" ", "").split("=")
+        # skip empty entries (ex: trailing comma), an empty key would insert the value everywhere
+        if len(corres_split) < 2 or not corres_split[0]:
+            continue
+        clean_filepath = clean_filepath.replace(corres_split[0], corres_split[-1])
     if del_signs:
         complete_filepath = clean_filepath[del_x_signs:]
     else:
@@ -600,17 +717,8 @@ def create_outputsNodes(selected_scene, selected_scene_layer_list, output_enable
         outputs_output_corresponding_dict[corres_split[0]] = corres_split[-1]
         #print(f"{outputs_output_corresponding_dict=}")
 
-    # remove main output namefile to keep only filepath : 
-    main_file_output = get_base_path(selected_scene)
-    # main_file_output = selected_scene.render.filepath
-    # possible_separator = ["\\"]
-    # for separator in possible_separator:
-    #     if separator in main_file_output:
-    #         main_file_output = main_file_output.split(separator)
-    #         file_name = main_file_output[-1]
-    #         main_file_output.remove(file_name)
-    #         main_file_output = separator.join(main_file_output)
-    #         main_file_output = f"{main_file_output}{separator}"
+    # base path template, independent from the scene render path
+    ensure_basepath_template(selected_scene)
 
     # if scene is on a video format, force use of fileformat_checkbox
     if selected_scene.render.image_settings.file_format == 'FFMPEG':
@@ -630,7 +738,7 @@ def create_outputsNodes(selected_scene, selected_scene_layer_list, output_enable
         output_node_name = f"File Output - {layer.name}"
 
         # update base_path
-        layer_basepath = main_file_output + nodes_paths(layer.name,"",bpy.context.scene.vloutputs_props.basepath_previs,False)
+        layer_basepath = resolve_basepath(selected_scene, layer.name)
         max_pathlength = max(max_pathlength, len(layer_basepath))
 
         if len(layer_basepath) <= MAX_PATH_LENGTH:
@@ -686,7 +794,7 @@ def create_outputsNodes(selected_scene, selected_scene_layer_list, output_enable
                     # if output in outputs_output_corresponding_dict.keys():
                     #     output = outputs_output_corresponding_dict[output]
                     # create the outputs paths regarding user fields
-                    vloutput_path = nodes_paths(layer.name, output, bpy.context.scene.vloutputs_props.subpath_previs, True)
+                    vloutput_path = nodes_paths(layer.name, output, bpy.context.scene.vloutputs_props.subpath_previs, True, scene=selected_scene)
                     #print(f"{vloutput_path=}")
 
                     # check if user wants to change the string
@@ -711,7 +819,7 @@ def create_outputsNodes(selected_scene, selected_scene_layer_list, output_enable
                     # if input_slot in outputs_output_corresponding_dict.keys():
                     #     input_slot = outputs_output_corresponding_dict[input_slot]
                     # create the outputs paths regarding user fields
-                    vloutput_path = nodes_paths(layer.name,input_slot,bpy.context.scene.vloutputs_props.subpath_previs,True)
+                    vloutput_path = nodes_paths(layer.name,input_slot,bpy.context.scene.vloutputs_props.subpath_previs,True, scene=selected_scene)
                     max_pathlength = max(max_pathlength, len(layer_basepath) + len(vloutput_path))
                     # change the name
                     if bpy.context.scene.vloutputs_props.outputs_alpha_solo == False and input_slot != "Alpha":
@@ -720,14 +828,7 @@ def create_outputsNodes(selected_scene, selected_scene_layer_list, output_enable
                     elif input_slot == "Alpha":
                         iter += 1
 
-            # update base path (from scene output)
-            base_path = compo_tree.nodes[output_node_name].directory
-            #print(f"{base_path=}")
-            if change_only_node_output == False:
-                for string in outputs_output_corresponding_dict.keys():
-                    if string in base_path :
-                        compo_tree.nodes[output_node_name].directory = base_path.replace(string,outputs_output_corresponding_dict.get(string))
-
+            # base path translation is done in resolve_basepath (skipped with change_only_node_output)
 
             # clean unused output
             if clear_unusedSockets:
@@ -809,9 +910,10 @@ class VLOUTPUT_OT_dellastcharacter(bpy.types.Operator):
         vloutputs_props = context.scene.vloutputs_props
 
         if vloutputs_props.path_to_change == "Base Path":
-            if vloutputs_props.basepath_previs != "":
-                output_split = vloutputs_props.basepath_previs.split("**")
-                vloutputs_props.basepath_previs = "**".join(output_split[:-1])
+            ensure_basepath_template(context.scene)
+            if vloutputs_props.basepath_template != "":
+                output_split = vloutputs_props.basepath_template.split("**")
+                vloutputs_props.basepath_template = "**".join(output_split[:-1])
 
         elif vloutputs_props.path_to_change == "Subpath": 
             if vloutputs_props.subpath_previs != "":
@@ -837,7 +939,8 @@ class VLOUTPUT_OT_add_character_enum(bpy.types.Operator):
 
     def execute(self, context):
         if context.scene.vloutputs_props.path_to_change == "Base Path": 
-            context.scene.vloutputs_props.basepath_previs += f"**{self.character}"
+            ensure_basepath_template(context.scene)
+            context.scene.vloutputs_props.basepath_template += f"**{self.character}"
         elif context.scene.vloutputs_props.path_to_change == "Subpath": 
             context.scene.vloutputs_props.subpath_previs += f"**{self.character}"
 
@@ -849,7 +952,7 @@ TEMPLATE_CLIPBOARD_KEY = "vloutputs_path_templates"
 # (clipboard key, label, owner getter, attribute name)
 TEMPLATE_ITEMS = (
     ("render_filepath", "Scene Output", lambda scene: scene.render, "filepath"),
-    ("basepath", "Base Path", lambda scene: scene.vloutputs_props, "basepath_previs"),
+    ("basepath_template", "Base Path", lambda scene: scene.vloutputs_props, "basepath_template"),
     ("subpath", "Subpath", lambda scene: scene.vloutputs_props, "subpath_previs"),
 )
 
@@ -863,6 +966,7 @@ class VLOUTPUT_OT_copy_path_templates(bpy.types.Operator):
     bl_description = "Copy scene output path, base path and subpath templates to the clipboard, to paste them in another shot"
 
     def execute(self, context):
+        ensure_basepath_template(context.scene)
         templates = {key: getattr(owner(context.scene), attr) for key, _label, owner, attr in TEMPLATE_ITEMS}
         context.window_manager.clipboard = json.dumps({TEMPLATE_CLIPBOARD_KEY: templates})
         self.report({'INFO'}, "Scene output, base path and subpath templates copied")
@@ -875,10 +979,10 @@ class VLOUTPUT_OT_paste_path_templates(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     use_render_filepath: bpy.props.BoolProperty(name="Scene Output", default=True, options={'SKIP_SAVE'})
-    use_basepath: bpy.props.BoolProperty(name="Base Path", default=True, options={'SKIP_SAVE'})
+    use_basepath_template: bpy.props.BoolProperty(name="Base Path", default=True, options={'SKIP_SAVE'})
     use_subpath: bpy.props.BoolProperty(name="Subpath", default=True, options={'SKIP_SAVE'})
     new_render_filepath: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
-    new_basepath: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
+    new_basepath_template: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
     new_subpath: bpy.props.StringProperty(options={'SKIP_SAVE', 'HIDDEN'})
 
     def invoke(self, context, event):
@@ -889,6 +993,11 @@ class VLOUTPUT_OT_paste_path_templates(bpy.types.Operator):
         except (ValueError, TypeError, KeyError):
             self.report({'WARNING'}, "No path templates in clipboard (use copy button first)")
             return {"CANCELLED"}
+
+        ensure_basepath_template(context.scene)
+        # clipboard of a previous version: base path was added to the render path folder
+        if "basepath_template" not in data and isinstance(data.get("basepath"), str):
+            data["basepath_template"] = compose_legacy_basepath(context.scene, data["basepath"])
 
         for key, _label, owner, attr in TEMPLATE_ITEMS:
             current = getattr(owner(context.scene), attr)
